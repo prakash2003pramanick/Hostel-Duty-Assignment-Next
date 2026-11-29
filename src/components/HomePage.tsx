@@ -27,6 +27,7 @@ export default function HomePage() {
   const [loadingOptions, setLoadingOptions] = useState(false);
   const [excludeConfigExpanded, setExcludeConfigExpanded] = useState(false);
   const [generatingDuty, setGeneratingDuty] = useState(false);
+  const [previewingDuty, setPreviewingDuty] = useState(false);
 
   const gender = hostelType === "BOY'S" ? "MALE" : "FEMALE";
   const typeParam = hostelType === "BOY'S" ? "BOYS" : "GIRLS";
@@ -157,12 +158,103 @@ export default function HomePage() {
     }
   };
 
+  const handlePreviewExcel = async () => {
+    if (!startDate || !endDate) {
+      alert("Please fill all fields.");
+      return;
+    }
+
+    const dutyData = {
+      startDate: formatDateToYMD(startDate),
+      endDate: formatDateToYMD(endDate),
+      gender,
+      excludedGroups,
+      excludedSchools,
+      excludedHostels,
+      startFromWhereLeft,
+      allowDuplicateEntries,
+      reassign,
+      dryRun: true,
+    };
+
+    setPreviewingDuty(true);
+    try {
+      const assignRes = await fetch("/api/duty/assign_duty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(dutyData),
+      });
+
+      if (!assignRes.ok) {
+        const errData = await assignRes.json().catch(() => ({}));
+        throw new Error(
+          errData.message || errData.error || "Failed to generate preview"
+        );
+      }
+
+      const assignments = await assignRes.json();
+      if (
+        !assignments ||
+        !Array.isArray(assignments) ||
+        assignments.length === 0
+      ) {
+        alert(
+          "No assignments generated. Check if you have sufficient data (hostels, groups, faculty)."
+        );
+        return;
+      }
+
+      const exportRes = await fetch("/api/duty/export_excel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assignments,
+          startDate: dutyData.startDate,
+          endDate: dutyData.endDate,
+          gender: dutyData.gender,
+        }),
+      });
+
+      if (!exportRes.ok) throw new Error("Failed to export Excel");
+
+      const blob = await exportRes.blob();
+      const url = window.URL.createObjectURL(blob);
+      const contentDisposition = exportRes.headers.get("Content-Disposition");
+      let filename = `DutySheet_PREVIEW_${dutyData.startDate}_to_${dutyData.endDate}.xlsx`;
+      if (contentDisposition) {
+        const match = contentDisposition.match(/filename="?([^";\n]+)"?/);
+        if (match) filename = "PREVIEW_" + match[1].trim();
+      }
+
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", filename);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (error) {
+      console.error(error);
+      alert(
+        error instanceof Error ? error.message : "Error generating preview"
+      );
+    } finally {
+      setPreviewingDuty(false);
+    }
+  };
+
   return (
     <div className="container container-relative">
       {generatingDuty && (
         <div className="page-loader-overlay">
           <div className="page-loader-spinner" />
           <span className="page-loader-text">Generating duty assignment…</span>
+        </div>
+      )}
+      {previewingDuty && (
+        <div className="page-loader-overlay">
+          <div className="page-loader-spinner" />
+          <span className="page-loader-text">Generating preview (no DB save)…</span>
         </div>
       )}
       <h1>Duty Assignment System</h1>
@@ -354,6 +446,13 @@ export default function HomePage() {
       <div className="button-group">
         <button onClick={handleGenerateDuty} className="generate-btn">
           Generate Duty
+        </button>
+        <button
+          onClick={handlePreviewExcel}
+          className="generate-btn"
+          style={{ background: "var(--accent-secondary, #6c757d)" }}
+        >
+          Preview Excel (No Save)
         </button>
       </div>
     </div>

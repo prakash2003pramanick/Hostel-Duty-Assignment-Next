@@ -42,3 +42,6 @@ next-env.d.ts
 
 #generated reports
 /reports
+/exports
+/previews
+/production

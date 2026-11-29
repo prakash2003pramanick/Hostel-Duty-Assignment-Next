@@ -13,7 +13,8 @@
     "import-counts": "node --env-file=.env.local scripts/import-duty-counts.js",
     "backup-db": "node --env-file=.env.local scripts/backup-db.js",
     "find-missing-duty": "node --env-file=.env.local scripts/find-faculty-without-duty.js",
-    "swap-oct-faculty": "node --env-file=.env.local scripts/swap-oct-faculty.js"
+    "swap-oct-faculty": "node --env-file=.env.local scripts/swap-oct-faculty.js",
+    "rollback-month": "node --env-file=.env.local scripts/rollback-month-assignments.js"
   },
   "dependencies": {
     "date-fns": "^4.1.0",

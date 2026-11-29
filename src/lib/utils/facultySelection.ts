@@ -281,6 +281,7 @@ export interface SelectFacultiesOpts {
   alreadyAssignedToday: Set<string>;
   alreadyAssignedThisMonth?: Set<string>;
   allowDuplicateEntries?: boolean;
+  teachingPriority?: boolean;
 }
 
 /**
@@ -304,6 +305,7 @@ export const selectFacultiesForGroup = (
     alreadyAssignedToday,
     alreadyAssignedThisMonth = new Set(),
     allowDuplicateEntries = false,
+    teachingPriority = false,
   } = opts;
 
   const n = group.numberOfFacutlyPerDay;
@@ -376,6 +378,42 @@ export const selectFacultiesForGroup = (
     }
     return f;
   };
+
+  if (teachingPriority) {
+    const ranges =
+      n === 1
+        ? simulateRoomRangesForBucket(groupHostels, 1, planningDays)
+        : n === 2
+          ? simulateRoomRangesForBucket(groupHostels, 2, planningDays)
+          : n === 4
+            ? (() => {
+                const half = Math.floor(groupHostels.length / 2);
+                return [
+                  ...simulateRoomRangesForBucket(
+                    groupHostels.slice(0, half),
+                    2,
+                    planningDays
+                  ),
+                  ...simulateRoomRangesForBucket(
+                    groupHostels.slice(half),
+                    2,
+                    planningDays
+                  ),
+                ];
+              })()
+            : [];
+
+    for (let idx = 0; idx < n; idx++) {
+      const faculty = pickWithFallbackHelper(
+        pools.teaching,
+        pools.nonTeaching,
+        ranges[idx]?.length ? ranges[idx] : null
+      );
+      addToExclude(faculty);
+      if (faculty) selected.push(faculty);
+    }
+    return selected;
+  }
 
   if (n === 1) {
     const preferPool = weekend ? pools.nonTeaching : pools.teaching;

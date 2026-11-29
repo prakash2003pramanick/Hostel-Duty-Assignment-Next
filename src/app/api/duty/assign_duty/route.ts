@@ -16,8 +16,7 @@ import {
 } from "@/lib/utils/facultySelection";
 
 export async function POST(request: NextRequest) {
-  const session = await mongoose.startSession();
-
+  let session: mongoose.ClientSession | null = null;
   try {
     const body = await request.json();
     const {
@@ -30,6 +29,14 @@ export async function POST(request: NextRequest) {
       startFromWhereLeft = false,
       allowDuplicateEntries,
       reassign = false,
+      dryRun = false,
+      employeeGroupFilter, // "TEACHING" | "NON-TEACHING" | undefined (= all)
+      teachingPriority = false,
+      previouslyAssignedFacultyIds = [],
+      // When duplicates are not allowed and the unused faculty pool is too small
+      // for the whole range, use fewer staff per hostel group (4→2, 2→1) so the
+      // pool lasts every day instead of running dry part-way through.
+      fitStaffToPool = false,
     } = body;
 
     const shouldResolveDuplicates =
@@ -43,6 +50,9 @@ export async function POST(request: NextRequest) {
     }
 
     await connectDB();
+
+    // Only open a session when we intend to write to the DB
+    session = dryRun ? null : await mongoose.startSession();
 
     const start = new Date(startDate);
     const end = new Date(endDate);
@@ -73,6 +83,23 @@ export async function POST(request: NextRequest) {
         { status: 404 }
       );
     }
+
+    // TEMP: staff hard-coded to be skipped from every assignment run
+    const HARD_EXCLUDED_EMPLOYEE_CODES = new Set(["104713", "101685"]);
+    const eligibleFaculties = faculties.filter(
+      (f) => !HARD_EXCLUDED_EMPLOYEE_CODES.has(String(f.employeeCode ?? "").trim())
+    );
+
+    // Apply optional employeeGroup filter
+    const filteredFaculties = employeeGroupFilter
+      ? eligibleFaculties.filter((f) => {
+          const grp = (f.employeeGroup || "").toString().trim().toUpperCase();
+          const filter = employeeGroupFilter.toString().trim().toUpperCase();
+          if (filter === "TEACHING") return grp === "TEACHING";
+          if (filter === "NON-TEACHING") return grp !== "TEACHING";
+          return true;
+        })
+      : eligibleFaculties;
 
     const hostelNames = hostels.map((h) => h.name);
     const groupNames = groups.map((g) => g.name);
@@ -174,9 +201,9 @@ export async function POST(request: NextRequest) {
       lastAssignmentMap,
       lastRoomRangeMap,
       lastWeekendMap,
-    } = await loadFacultyLastAssignmentData(faculties, DutyAssignment);
+    } = await loadFacultyLastAssignmentData(filteredFaculties, DutyAssignment);
     mergeFacultyLastDutyIntoMaps(
-      faculties,
+      filteredFaculties,
       lastAssignmentMap,
       lastRoomRangeMap,
       lastWeekendMap
@@ -186,7 +213,7 @@ export async function POST(request: NextRequest) {
       weekendCountMap,
       weekdaysCountMap,
       totalCountMap,
-    } = await loadFacultyCountData(faculties, Count);
+    } = await loadFacultyCountData(filteredFaculties, Count);
 
     const response: { groupName: string; assignments: unknown[] }[] = [];
     const bulkDutyOps: unknown[] = [];
@@ -207,11 +234,23 @@ export async function POST(request: NextRequest) {
       { weekdaysCount: number; weekendCount: number; total: number }
     >();
 
-    session.startTransaction();
+    if (session) session.startTransaction();
 
     let currentDate = new Date(start);
     let currentMonth = currentDate.getMonth();
-    const alreadyAssignedThisMonth = new Set<string>();
+    const alreadyAssignedThisMonth = new Set<string>(
+      shouldResolveDuplicates && Array.isArray(previouslyAssignedFacultyIds)
+        ? previouslyAssignedFacultyIds.map((id: unknown) => String(id))
+        : []
+    );
+
+    // Total staff needed per day at full strength (used by fitStaffToPool)
+    const fullStaffPerDay = groups.reduce((sum, g) => {
+      const hasHostels = (g.hostelName || []).some((hn: string) =>
+        hostelState.has(hn)
+      );
+      return hasHostels ? sum + Number(g.numberOfFacutlyPerDay || 0) : sum;
+    }, 0);
 
     for (let dayIndex = 0; dayIndex < totalDays; dayIndex++) {
       if (currentDate.getMonth() !== currentMonth) {
@@ -220,6 +259,7 @@ export async function POST(request: NextRequest) {
       }
 
       const alreadyAssignedToday = new Set<string>();
+      let fullStaffDoneToday = 0;
 
       for (const group of groups) {
         const groupHostels = (group.hostelName || [])
@@ -227,6 +267,28 @@ export async function POST(request: NextRequest) {
           .filter(Boolean);
 
         if (!groupHostels.length) continue;
+
+        // Staff for this group today: full strength unless the unused pool is
+        // short, in which case scale down (allowed sizes 1, 2, 4).
+        const fullStaff = Number(group.numberOfFacutlyPerDay || 0);
+        let effectiveStaff = fullStaff;
+        if (fitStaffToPool && shouldResolveDuplicates) {
+          const unusedPool = filteredFaculties.reduce(
+            (c, f) => c + (alreadyAssignedThisMonth.has(String(f._id)) ? 0 : 1),
+            0
+          );
+          const neededFromNow =
+            (totalDays - dayIndex - 1) * fullStaffPerDay +
+            (fullStaffPerDay - fullStaffDoneToday);
+          if (neededFromNow > 0 && unusedPool < neededFromNow) {
+            const target = Math.floor((fullStaff * unusedPool) / neededFromNow);
+            effectiveStaff = Math.min(
+              fullStaff,
+              target >= 4 ? 4 : target >= 2 ? 2 : 1
+            );
+          }
+        }
+        fullStaffDoneToday += fullStaff;
 
         const dateStr = currentDate.toISOString().split("T")[0];
         const existingKey = `${dateStr}__${group.name}`;
@@ -251,7 +313,7 @@ export async function POST(request: NextRequest) {
         if (existing && existing.facultyIds.size > 0) {
           // Use existing assignment - resolve faculty from faculties list, preserve order
           const facultyMap = new Map(
-            faculties.map((f) => [String(f._id), f])
+            filteredFaculties.map((f) => [String(f._id), f])
           );
           const ordered: Array<{
             _id: unknown;
@@ -294,9 +356,12 @@ export async function POST(request: NextRequest) {
           facultiesForDay = ordered;
         } else {
           facultiesForDay = selectFacultiesForGroup({
-            group: group as unknown as SelectFacultiesOpts["group"],
+            group: {
+              ...(group as unknown as SelectFacultiesOpts["group"]),
+              numberOfFacutlyPerDay: effectiveStaff,
+            },
             date: currentDate,
-            faculties,
+            faculties: filteredFaculties,
             lastAssignmentMap,
             lastRoomRangeMap,
             lastWeekendMap,
@@ -308,10 +373,15 @@ export async function POST(request: NextRequest) {
             alreadyAssignedToday,
             alreadyAssignedThisMonth,
             allowDuplicateEntries: !shouldResolveDuplicates,
+            teachingPriority,
           });
         }
 
-        const required = group.numberOfFacutlyPerDay;
+        // Existing (already saved) assignments may have fewer staff than configured
+        // (fitStaffToPool), so only require what was actually saved.
+        const required = existing
+          ? Math.min(group.numberOfFacutlyPerDay, existing.facultyIds.size)
+          : effectiveStaff;
         if (facultiesForDay.length < required) continue;
 
         facultiesForDay.forEach((f) =>
@@ -554,57 +624,63 @@ export async function POST(request: NextRequest) {
       currentDate.setDate(currentDate.getDate() + 1);
     }
 
-    if (bulkDutyOps.length) {
-      await DutyAssignment.bulkWrite(bulkDutyOps as never[], { session });
-    }
-
-    if (facultyUpdates.size) {
-      const facultyBulkOps = [];
-      for (const [fid, update] of facultyUpdates) {
-        facultyBulkOps.push({
-          updateOne: {
-            filter: { _id: fid },
-            update: { $set: update },
-          },
-        });
+    if (!dryRun) {
+      if (bulkDutyOps.length) {
+        await DutyAssignment.bulkWrite(bulkDutyOps as never[], session ? { session } : {});
       }
-      await Faculty.bulkWrite(facultyBulkOps as never[], { session });
-    }
 
-    if (countIncrements.size) {
-      const countBulkOps = [];
-      for (const [empCode, incs] of countIncrements) {
-        countBulkOps.push({
-          updateOne: {
-            filter: { empId: empCode },
-            update: {
-              $inc: {
-                weekdaysCount: incs.weekdaysCount,
-                weekendCount: incs.weekendCount,
-                total: incs.total,
-              },
-              $set: {
-                updatedAt: new Date(),
-              },
-              $setOnInsert: {
-                empId: empCode,
-                createdAt: new Date(),
-              },
+      if (facultyUpdates.size) {
+        const facultyBulkOps = [];
+        for (const [fid, update] of facultyUpdates) {
+          facultyBulkOps.push({
+            updateOne: {
+              filter: { _id: fid },
+              update: { $set: update },
             },
-            upsert: true,
-          },
-        });
+          });
+        }
+        await Faculty.bulkWrite(facultyBulkOps as never[], session ? { session } : {});
       }
-      await Count.bulkWrite(countBulkOps as never[], { session });
+
+      if (countIncrements.size) {
+        const countBulkOps = [];
+        for (const [empCode, incs] of countIncrements) {
+          countBulkOps.push({
+            updateOne: {
+              filter: { empId: empCode },
+              update: {
+                $inc: {
+                  weekdaysCount: incs.weekdaysCount,
+                  weekendCount: incs.weekendCount,
+                  total: incs.total,
+                },
+                $set: {
+                  updatedAt: new Date(),
+                },
+                $setOnInsert: {
+                  empId: empCode,
+                  createdAt: new Date(),
+                },
+              },
+              upsert: true,
+            },
+          });
+        }
+        await Count.bulkWrite(countBulkOps as never[], session ? { session } : {});
+      }
     }
 
-    await session.commitTransaction();
-    session.endSession();
+    if (session) {
+      await session.commitTransaction();
+      session.endSession();
+    }
 
     return NextResponse.json(response);
   } catch (err) {
-    await session.abortTransaction();
-    session.endSession();
+    if (session) {
+      await session.abortTransaction();
+      session.endSession();
+    }
     console.error(err);
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Unknown error" },
