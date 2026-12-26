@@ -1,12 +1,13 @@
 import mongoose from "mongoose";
+import { countedSlots } from "./counted-duty-slots.js";
 
 /**
  * Script: Reduce duty counts for staff who had hostel duty in a date range
  *
  * Default range is 2026-12-23 to 2026-12-31 (both inclusive).
  *
- * Takes back exactly what assigning those duties added to the counts: 1 for every
- * duty record a staff member holds in the range (one per hostel per day), from
+ * Takes back exactly what assigning those duties added to the counts (1 per day
+ * for duties saved with countedPerDay, 1 per hostel per day for older ones), from
  * weekdaysCount or weekendCount according to the duty date, and from total.
  * Counts never go below 0.
  *
@@ -57,23 +58,20 @@ const isWeekend = (date) => {
 function collectStaff(duties) {
   const staff = new Map(); // code -> { name, weekdays, weekend }
   const missingCode = [];
-  for (const duty of duties) {
-    for (const f of [duty.faculty1, duty.faculty2]) {
-      if (!f || (!f.id && !f.employeeCode)) continue;
-      const code = String(f.employeeCode ?? "").trim();
-      if (!code) {
-        missingCode.push(`${f.name ?? f.id} (${duty.date.toISOString().slice(0, 10)}, ${duty.hostel})`);
-        continue;
-      }
-      const entry = staff.get(code) || {
-        name: String(f.name ?? "").trim(),
-        weekdays: 0,
-        weekend: 0,
-      };
-      if (isWeekend(duty.date)) entry.weekend += 1;
-      else entry.weekdays += 1;
-      staff.set(code, entry);
+  for (const { faculty: f, duty } of countedSlots(duties)) {
+    const code = String(f.employeeCode ?? "").trim();
+    if (!code) {
+      missingCode.push(`${f.name ?? f.id} (${duty.date.toISOString().slice(0, 10)}, ${duty.hostel})`);
+      continue;
     }
+    const entry = staff.get(code) || {
+      name: String(f.name ?? "").trim(),
+      weekdays: 0,
+      weekend: 0,
+    };
+    if (isWeekend(duty.date)) entry.weekend += 1;
+    else entry.weekdays += 1;
+    staff.set(code, entry);
   }
   return { staff, missingCode };
 }

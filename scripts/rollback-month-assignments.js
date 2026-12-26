@@ -1,12 +1,14 @@
 import mongoose from "mongoose";
+import { countedSlots } from "./counted-duty-slots.js";
 
 /**
  * Script: Roll back a generated month's duty assignments
  *
  * For the target month this script:
  *  1. Deletes every DutyAssignment dated in the month.
- *  2. Decrements each faculty's Count (weekdaysCount / weekendCount / total) once
- *     per duty they held (weekday or weekend bucket, from the duty date).
+ *  2. Decrements each faculty's Count (weekdaysCount / weekendCount / total) by
+ *     what those duties added: 1 per day for duties saved with countedPerDay,
+ *     1 per record for older ones (weekday or weekend bucket, from the duty date).
  *  3. Recomputes each affected faculty's lastDuty / lastWeekEndDuty from the duty
  *     history that remains (unsets them if nothing remains).
  *
@@ -124,9 +126,8 @@ async function run() {
     if (f.id) e.ids.add(String(f.id));
     perFaculty.set(key, e);
   };
-  for (const d of monthDuties) {
-    bump(d.faculty1, d);
-    bump(d.faculty2, d);
+  for (const { faculty, duty } of countedSlots(monthDuties)) {
+    bump(faculty, duty);
   }
   console.log(` Faculty affected: ${perFaculty.size}`);
 

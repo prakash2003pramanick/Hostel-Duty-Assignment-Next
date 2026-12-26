@@ -20,6 +20,8 @@ const DutySchema = new mongoose.Schema(
       name: String,
       employeeGroup: String,
     },
+    // Set on duties whose counts went up 1 per staff per day (not per hostel)
+    countedPerDay: Boolean,
   },
   { timestamps: true }
 );

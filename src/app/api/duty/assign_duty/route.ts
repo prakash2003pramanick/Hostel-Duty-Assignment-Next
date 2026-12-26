@@ -215,6 +215,28 @@ export async function POST(request: NextRequest) {
       totalCountMap,
     } = await loadFacultyCountData(filteredFaculties, Count);
 
+    // Counts go up once per staff per day, however many hostels they cover.
+    // Seeded with saved duties so a later run doesn't count the same day again.
+    const dutyDayKey = (staff: string, date: Date) =>
+      `${staff}__${date.toISOString().split("T")[0]}`;
+    const countedDutyDays = new Set<string>();
+    const savedDuties = (await DutyAssignment.find({
+      date: { $gte: start, $lte: end },
+    })
+      .select("date faculty1 faculty2")
+      .lean()) as unknown as Array<{
+      date: Date;
+      faculty1?: { id?: Types.ObjectId; employeeCode?: string };
+      faculty2?: { id?: Types.ObjectId; employeeCode?: string };
+    }>;
+    for (const duty of savedDuties) {
+      for (const f of [duty.faculty1, duty.faculty2]) {
+        if (!f || (!f.id && !f.employeeCode)) continue;
+        const staff = String(f.employeeCode || "").trim() || String(f.id);
+        countedDutyDays.add(dutyDayKey(staff, new Date(duty.date)));
+      }
+    }
+
     const response: { groupName: string; assignments: unknown[] }[] = [];
     const bulkDutyOps: unknown[] = [];
     const facultyUpdates = new Map<
@@ -559,15 +581,20 @@ export async function POST(request: NextRequest) {
                 });
                 lastAssignmentMap.set(fid, dateMs);
                 lastRoomRangeMap.set(fid, roomRange);
+                if (weekend) lastWeekendMap.set(fid, dateMs);
+
+                const empCode = String(faculty.employeeCode || "").trim();
+                const dayKey = dutyDayKey(empCode || fid, currentDate);
+                if (countedDutyDays.has(dayKey)) return;
+                countedDutyDays.add(dayKey);
+
                 if (weekend) {
-                  lastWeekendMap.set(fid, dateMs);
                   weekendCountMap.set(fid, (weekendCountMap.get(fid) || 0) + 1);
                 } else {
                   weekdaysCountMap.set(fid, (weekdaysCountMap.get(fid) || 0) + 1);
                 }
                 totalCountMap.set(fid, (totalCountMap.get(fid) || 0) + 1);
 
-                const empCode = String(faculty.employeeCode || "").trim();
                 if (empCode) {
                   const currentInc = countIncrements.get(empCode) || {
                     weekdaysCount: 0,
@@ -608,6 +635,7 @@ export async function POST(request: NextRequest) {
                       roomRange: `${safeStart}-${safeEnd}`,
                       faculty1: toFacultyDoc(bucket.faculties[0]),
                       faculty2: toFacultyDoc(bucket.faculties[1]),
+                      countedPerDay: true,
                     },
                   },
                 });
